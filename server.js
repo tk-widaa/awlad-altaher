@@ -15,6 +15,7 @@ const { WorkspaceService } = require('./src/services/workspace');
 const { OrchestratorService } = require('./src/services/orchestrator');
 const { ProactiveService } = require('./src/services/proactive');
 const { IntegrationsService } = require('./src/services/integrations');
+const { SupabaseDB } = require('./src/services/supabase-db');
 const { scanFiles } = require('./src/services/security-scanner');
 const { safeResolve } = require('./src/utils/fs-safe');
 const { IS_SERVERLESS } = require('./src/utils/paths');
@@ -42,14 +43,45 @@ const MIME = {
 };
 
 // ---------- Initialize Services ----------
+const supabaseDb = new SupabaseDB();
 const store = new Store();
+store.setDb(supabaseDb);
 const ai = new AIProviderService(store);
 const memory = new MemoryService(store);
+memory.setDb(supabaseDb);
 const auth = new AuthorizationService(store);
+auth.setDb(supabaseDb);
 const workspace = new WorkspaceService(store, auth);
+workspace.setDb(supabaseDb);
 const orchestrator = new OrchestratorService({ store, ai, memory, auth, workspace });
 const proactive = new ProactiveService({ store, ai, memory, workspace, auth });
 const integrations = new IntegrationsService(auth);
+
+let hydratePromise = null;
+async function ensureHydrated() {
+  if (!supabaseDb.isEnabled()) return;
+  if (supabaseDb.hydratedAt) return;
+  if (!hydratePromise) {
+    hydratePromise = (async () => {
+      try {
+        const [blobs, projectFiles] = await Promise.all([
+          supabaseDb.getAllBlobs(),
+          supabaseDb.getAllProjectFiles(),
+        ]);
+        store.applyRemote(blobs.state, blobs.settings);
+        memory.applyRemote(blobs.memories);
+        auth.applyRemote(blobs.authorization, blobs.audit);
+        workspace.applyRemote(blobs['workspace-meta'], projectFiles);
+        supabaseDb.hydratedAt = new Date().toISOString();
+      } catch (err) {
+        console.error('[supabase-hydrate]', err.message);
+      } finally {
+        hydratePromise = null;
+      }
+    })();
+  }
+  await hydratePromise;
+}
 
 // ---------- SSE Clients ----------
 const sseClients = new Set();
@@ -145,6 +177,7 @@ async function handleApi(req, res, url) {
       integrations: integrations.getStatus(),
       auditChain: auth.verifyAuditChain(),
       serverless: IS_SERVERLESS,
+      database: supabaseDb.getStatus(),
     });
   }
 
@@ -429,12 +462,20 @@ async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname.startsWith('/api/')) {
-      return await handleApi(req, res, url);
+      await ensureHydrated();
+      try {
+        return await handleApi(req, res, url);
+      } finally {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          await supabaseDb.flushPending();
+        }
+      }
     }
 
     // Live Sandboxed Project Preview: /preview/<projectId>/...
     const previewMatch = url.pathname.match(/^\/preview\/([a-z0-9-]+)(\/.*)?$/);
     if (previewMatch && req.method === 'GET') {
+      await ensureHydrated();
       const abs = workspace.resolvePreviewFile(previewMatch[1], previewMatch[2] || '/');
       if (!abs) {
         res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' });
@@ -463,10 +504,12 @@ async function handleRequest(req, res) {
 const server = http.createServer(handleRequest);
 
 if (require.main === module) {
+  ensureHydrated().catch(() => {});
   proactive.start();
   server.listen(PORT, HOST, () => {
     console.log(`AWLAD ALTAHER (اولاد الطاهر) running at http://${HOST}:${PORT}`);
     console.log(`Agents ready: ${AGENT_LIST.map((a) => a.name).join(' & ')}`);
+    console.log(`Database: ${supabaseDb.isEnabled() ? 'Supabase (persistent)' : 'Local filesystem (./data & ./projects)'}`);
     const anyKey = ['widaa', 'georgina'].some((id) => ai.hasConfiguredProvider(id));
     if (!anyKey) {
       console.log('Notice: No AI provider key configured yet. Open Settings in the UI or add keys to .env.');

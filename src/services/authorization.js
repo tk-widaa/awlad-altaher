@@ -23,12 +23,32 @@ const VALID_SCOPES = new Set([
 class AuthorizationService {
   constructor(store) {
     this.store = store;
+    this.db = null;
     const saved = readJson(AUTH_FILE, {});
     this.approvals = Array.isArray(saved.approvals) ? saved.approvals : [];
     this.grants = Array.isArray(saved.grants) ? saved.grants : [];
-    const existingAudit = readJsonLines(AUDIT_FILE, 1);
-    this.lastSeq = existingAudit.length ? existingAudit[0].seq : 0;
-    this.lastHash = existingAudit.length ? existingAudit[0].hash : 'GENESIS';
+    const existingAudit = readJsonLines(AUDIT_FILE, 0);
+    this.auditEntries = existingAudit;
+    this.lastSeq = existingAudit.length ? existingAudit[existingAudit.length - 1].seq : 0;
+    this.lastHash = existingAudit.length ? existingAudit[existingAudit.length - 1].hash : 'GENESIS';
+  }
+
+  setDb(db) {
+    this.db = db;
+  }
+
+  applyRemote(remoteAuth, remoteAudit) {
+    if (remoteAuth && typeof remoteAuth === 'object') {
+      this.approvals = Array.isArray(remoteAuth.approvals) ? remoteAuth.approvals : [];
+      this.grants = Array.isArray(remoteAuth.grants) ? remoteAuth.grants : [];
+      writeJsonAtomic(AUTH_FILE, { approvals: this.approvals, grants: this.grants });
+    }
+    if (Array.isArray(remoteAudit) && remoteAudit.length) {
+      this.auditEntries = remoteAudit;
+      const last = remoteAudit[remoteAudit.length - 1];
+      this.lastSeq = last.seq || remoteAudit.length;
+      this.lastHash = last.hash || 'GENESIS';
+    }
   }
 
   _save() {
@@ -36,6 +56,9 @@ class AuthorizationService {
       approvals: this.approvals,
       grants: this.grants,
     });
+    if (this.db) {
+      this.db.setBlob('authorization', { approvals: this.approvals, grants: this.grants });
+    }
   }
 
   logAudit({ actor, action, target, details = {} }) {
@@ -54,18 +77,24 @@ class AuthorizationService {
       .update(JSON.stringify(entry))
       .digest('hex');
     this.lastHash = entry.hash;
+    this.auditEntries.push(entry);
+    if (this.auditEntries.length > 500) this.auditEntries = this.auditEntries.slice(-500);
     appendJsonLine(AUDIT_FILE, entry);
+    if (this.db) this.db.setBlob('audit', this.auditEntries.slice(-400));
     this.store.emitEvent('audit', entry);
     return entry;
   }
 
   getAuditLog(limit = 150) {
-    return readJsonLines(AUDIT_FILE, limit).reverse();
+    const src = this.auditEntries.length ? this.auditEntries : readJsonLines(AUDIT_FILE, limit);
+    return src.slice(-limit).reverse();
   }
 
   verifyAuditChain() {
-    const entries = readJsonLines(AUDIT_FILE, 0);
-    let prev = 'GENESIS';
+    const entries = this.auditEntries.length ? this.auditEntries : readJsonLines(AUDIT_FILE, 0);
+    if (!entries.length) return { valid: true, count: 0 };
+    // Support truncated windows gracefully by checking linkage from first retained entry
+    let prev = entries[0].prevHash;
     for (const entry of entries) {
       if (entry.prevHash !== prev) {
         return { valid: false, brokenAtSeq: entry.seq };

@@ -90,10 +90,29 @@ class Store extends EventEmitter {
   constructor() {
     super();
     this.setMaxListeners(50);
+    this.db = null;
     ensureDir(DATA_DIR);
     this.state = { ...createDefaultState(), ...readJson(STATE_FILE, {}) };
     this.settings = this._mergeSettings(readJson(SETTINGS_FILE, {}));
     this._ensureTodayUsage();
+  }
+
+  setDb(db) {
+    this.db = db;
+  }
+
+  applyRemote(remoteState, remoteSettings) {
+    if (remoteState && typeof remoteState === 'object') {
+      this.state = { ...createDefaultState(), ...remoteState };
+      this._ensureTodayUsage();
+      writeJsonAtomic(STATE_FILE, this.state);
+    }
+    if (remoteSettings && typeof remoteSettings === 'object') {
+      // Never overwrite local/env API keys from remote DB
+      const { keys, ...safeRemote } = remoteSettings;
+      this.settings = this._mergeSettings({ ...this.settings, ...safeRemote, keys: this.settings.keys });
+      writeJsonAtomic(SETTINGS_FILE, this.settings);
+    }
   }
 
   _mergeSettings(saved) {
@@ -135,10 +154,16 @@ class Store extends EventEmitter {
 
   saveState() {
     writeJsonAtomic(STATE_FILE, this.state);
+    if (this.db) this.db.setBlob('state', this.state);
   }
 
   saveSettings() {
     writeJsonAtomic(SETTINGS_FILE, this.settings);
+    if (this.db) {
+      // Strip raw API keys before persisting settings to Supabase
+      const { keys, ...safeSettings } = this.settings;
+      this.db.setBlob('settings', safeSettings);
+    }
   }
 
   emitEvent(type, payload) {

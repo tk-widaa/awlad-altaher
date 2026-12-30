@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'awlad-altaher-test-'));
 process.env.AWLAD_DATA_DIR = path.join(TEST_ROOT, 'data');
 process.env.AWLAD_PROJECTS_DIR = path.join(TEST_ROOT, 'projects');
+process.env.AWLAD_DISABLE_SUPABASE = '1';
 
 test.after(() => {
   fs.rmSync(TEST_ROOT, { recursive: true, force: true });
@@ -25,6 +26,15 @@ const { Store } = require('../src/services/store');
 const { AuthorizationService } = require('../src/services/authorization');
 const { MemoryService } = require('../src/services/memory');
 const { WorkspaceService } = require('../src/services/workspace');
+const { isLegacyJwt, SupabaseDB } = require('../src/services/supabase-db');
+
+test('SupabaseDB detects key formats cleanly and stays disabled in tests', () => {
+  assert.equal(isLegacyJwt('sb_secret_abc123'), false);
+  assert.equal(isLegacyJwt('eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig'), true);
+  const db = new SupabaseDB();
+  assert.equal(db.isEnabled(), false);
+  assert.equal(db.getStatus().provider, 'local');
+});
 
 test('Tests run fully isolated in temporary directories', () => {
   assert.ok(getDataDir().startsWith(TEST_ROOT));

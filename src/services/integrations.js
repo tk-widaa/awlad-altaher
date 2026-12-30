@@ -77,15 +77,16 @@ class IntegrationsService {
 
   async verifySupabase({ agentId = 'widaa' } = {}) {
     const url = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+    const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
     if (!url || !key) {
       throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured in .env.');
     }
+    const headers = { apikey: key };
+    if (key.startsWith('eyJ') && key.split('.').length === 3) {
+      headers.authorization = `Bearer ${key}`;
+    }
     const res = await fetch(`${url}/rest/v1/`, {
-      headers: {
-        apikey: key,
-        authorization: `Bearer ${key}`,
-      },
+      headers,
       signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {

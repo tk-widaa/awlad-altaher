@@ -191,7 +191,7 @@
       banner.classList.remove('hidden');
       banner.innerHTML = `<span>${esc(t('noKeyBanner'))}</span><button class="btn btn-sm btn-primary" id="bannerSettingsBtn">${esc(t('goSettings'))}</button>`;
       $('#bannerSettingsBtn').onclick = () => setView('settings');
-    } else if (state.data.serverless) {
+    } else if (state.data.serverless && !state.data.database?.connected) {
       banner.classList.remove('hidden');
       banner.innerHTML = `<span>${esc(t('serverlessBanner'))}</span><button class="btn btn-sm" id="bannerSettingsBtn">${esc(t('goSettings'))}</button>`;
       $('#bannerSettingsBtn').onclick = () => setView('settings');

@@ -21,6 +21,7 @@ function tokenize(text) {
 class MemoryService {
   constructor(store) {
     this.store = store;
+    this.db = null;
     const loaded = readJson(MEMORIES_FILE, {});
     this.data = {
       widaa: Array.isArray(loaded.widaa) ? loaded.widaa : [],
@@ -28,8 +29,22 @@ class MemoryService {
     };
   }
 
+  setDb(db) {
+    this.db = db;
+  }
+
+  applyRemote(remote) {
+    if (!remote || typeof remote !== 'object') return;
+    this.data = {
+      widaa: Array.isArray(remote.widaa) ? remote.widaa : [],
+      georgina: Array.isArray(remote.georgina) ? remote.georgina : [],
+    };
+    writeJsonAtomic(MEMORIES_FILE, this.data);
+  }
+
   _save() {
     writeJsonAtomic(MEMORIES_FILE, this.data);
+    if (this.db) this.db.setBlob('memories', this.data);
   }
 
   list(agentId, { projectId = null, query = '' } = {}) {

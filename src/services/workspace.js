@@ -21,14 +21,52 @@ class WorkspaceService {
   constructor(store, auth) {
     this.store = store;
     this.auth = auth;
+    this.db = null;
     ensureDir(PROJECTS_ROOT);
     this.meta = readJson(META_FILE, { files: {}, history: {} });
     // Ensure default project directory exists
     this.ensureProjectDir('awlad-demo');
   }
 
+  setDb(db) {
+    this.db = db;
+  }
+
+  applyRemote(remoteMeta, remoteFiles) {
+    if (remoteMeta && typeof remoteMeta === 'object') {
+      this.meta = {
+        files: remoteMeta.files || {},
+        history: remoteMeta.history || {},
+      };
+      writeJsonAtomic(META_FILE, this.meta);
+    }
+    if (Array.isArray(remoteFiles)) {
+      for (const row of remoteFiles) {
+        try {
+          const root = this.ensureProjectDir(row.project_id);
+          const { abs, rel } = safeResolve(root, row.path);
+          ensureDir(path.dirname(abs));
+          fs.writeFileSync(abs, String(row.content ?? ''), 'utf8');
+          const key = this._metaKey(row.project_id, rel);
+          this.meta.files[key] = {
+            ...(this.meta.files[key] || {}),
+            lastEditedBy: row.last_edited_by || 'system',
+            manualLock: Boolean(row.manual_lock),
+            version: row.version || 1,
+            hash: sha256(row.content ?? ''),
+            updatedAt: row.updated_at || new Date().toISOString(),
+          };
+        } catch {
+          // skip invalid row safely
+        }
+      }
+      writeJsonAtomic(META_FILE, this.meta);
+    }
+  }
+
   _saveMeta() {
     writeJsonAtomic(META_FILE, this.meta);
+    if (this.db) this.db.setBlob('workspace-meta', this.meta);
   }
 
   getProjectDir(projectId) {
@@ -208,6 +246,16 @@ class WorkspaceService {
       updatedAt: new Date().toISOString(),
     };
     this._saveMeta();
+    if (this.db) {
+      this.db.upsertProjectFile({
+        projectId: sanitizeSlug(projectId),
+        path: rel,
+        content,
+        lastEditedBy: actor,
+        manualLock: actor === 'ambassador',
+        version,
+      });
+    }
 
     const project = this.store.state.projects.find((p) => p.id === projectId);
     if (project) {
@@ -253,6 +301,7 @@ class WorkspaceService {
     fs.rmSync(abs, { recursive: true, force: false });
     delete this.meta.files[this._metaKey(projectId, rel)];
     this._saveMeta();
+    if (this.db) this.db.deleteProjectFile(sanitizeSlug(projectId), rel);
     this.auth.logAudit({ actor, action: 'file.deleted', target: `${projectId}/${rel}` });
     this.store.emitEvent('file_deleted', { projectId, path: rel, actor });
     return { deleted: rel };
