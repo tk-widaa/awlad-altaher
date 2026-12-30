@@ -147,3 +147,105 @@ test('MemoryService isolates agents and retrieves relevant items', () => {
   assert.ok(wHits.some((m) => m.content.includes('RLS')));
   assert.ok(!wHits.some((m) => m.content.includes('Cairo')));
 });
+
+test('End-to-end HTTP API handles projects, file CRUD, search, scan, ZIP, approvals, and honest errors', async () => {
+  const { server } = require('../server');
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const bootRes = await fetch(`${base}/api/bootstrap`);
+    assert.equal(bootRes.status, 200);
+    const boot = await bootRes.json();
+    assert.equal(boot.agents.length, 2);
+
+    // Create project
+    const pRes = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Test Site', language: 'ar' }),
+    });
+    assert.equal(pRes.status, 201);
+    const project = await pRes.json();
+
+    // Folder + file write v1 + v2 (creates history)
+    const fRes = await fetch(`${base}/api/projects/${project.id}/folder`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'assets' }),
+    });
+    assert.equal(fRes.status, 201);
+
+    await fetch(`${base}/api/projects/${project.id}/file`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'index.html', content: '<h1>v1</h1>' }),
+    });
+    await fetch(`${base}/api/projects/${project.id}/file`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'index.html', content: '<h1>v2</h1><script>eval("1")</script>' }),
+    });
+
+    // History has v1
+    const hist = await (await fetch(`${base}/api/projects/${project.id}/history?path=index.html`)).json();
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].content, '<h1>v1</h1>');
+
+    // Search finds v2
+    const search = await (await fetch(`${base}/api/projects/${project.id}/search?q=eval`)).json();
+    assert.equal(search.length, 1);
+
+    // Security scan detects eval()
+    const scan = await (await fetch(`${base}/api/projects/${project.id}/scan`, { method: 'POST' })).json();
+    assert.ok(scan.findings.some((f) => f.ruleId === 'SEC-002'));
+
+    // ZIP export works
+    const zipRes = await fetch(`${base}/api/projects/${project.id}/export.zip`);
+    assert.equal(zipRes.status, 200);
+    assert.equal(zipRes.headers.get('content-type'), 'application/zip');
+    const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+    assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+
+    // Honest failures when external tokens are missing
+    const origGh = process.env.GITHUB_TOKEN;
+    const origVc = process.env.VERCEL_TOKEN;
+    const origSb = process.env.SUPABASE_URL;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.VERCEL_TOKEN;
+    delete process.env.SUPABASE_URL;
+    try {
+      const ghErr = await fetch(`${base}/api/projects/${project.id}/github/push`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ repo: 'tk-widaa/demo', ambassadorApproved: true }),
+      });
+      assert.equal(ghErr.status, 400);
+
+      const vcErr = await fetch(`${base}/api/projects/${project.id}/vercel/deploy`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ambassadorApproved: true }),
+      });
+      assert.equal(vcErr.status, 400);
+
+      const sbErr = await fetch(`${base}/api/integrations/supabase/verify`, { method: 'POST' });
+      assert.equal(sbErr.status, 400);
+    } finally {
+      if (origGh) process.env.GITHUB_TOKEN = origGh;
+      if (origVc) process.env.VERCEL_TOKEN = origVc;
+      if (origSb) process.env.SUPABASE_URL = origSb;
+    }
+
+    // Delete file
+    const delRes = await fetch(`${base}/api/projects/${project.id}/file?path=index.html`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+
+    // Audit chain intact
+    const audit = await (await fetch(`${base}/api/audit`)).json();
+    assert.equal(audit.integrity.valid, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

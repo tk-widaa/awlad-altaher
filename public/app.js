@@ -191,6 +191,10 @@
       banner.classList.remove('hidden');
       banner.innerHTML = `<span>${esc(t('noKeyBanner'))}</span><button class="btn btn-sm btn-primary" id="bannerSettingsBtn">${esc(t('goSettings'))}</button>`;
       $('#bannerSettingsBtn').onclick = () => setView('settings');
+    } else if (state.data.serverless) {
+      banner.classList.remove('hidden');
+      banner.innerHTML = `<span>${esc(t('serverlessBanner'))}</span><button class="btn btn-sm" id="bannerSettingsBtn">${esc(t('goSettings'))}</button>`;
+      $('#bannerSettingsBtn').onclick = () => setView('settings');
     } else {
       banner.classList.add('hidden');
     }
@@ -506,11 +510,17 @@
           <div class="ide-pane-header">
             <span>${esc(t('filesExplorer'))}</span>
             <div style="display:flex;gap:4px">
-              <button class="btn btn-sm" id="newFileBtn">+F</button>
+              <button class="btn btn-sm" id="newFileBtn" title="New File">+F</button>
+              <button class="btn btn-sm" id="newFolderBtn" title="New Folder">+D</button>
               <button class="btn btn-sm" id="scanBtn">${esc(t('runScan'))}</button>
             </div>
           </div>
+          <div style="padding:6px;border-bottom:1px solid var(--border);display:flex;gap:4px">
+            <input id="ideSearchInput" style="flex:1;min-width:0;padding:5px 8px;font-size:12px" placeholder="${esc(t('searchFiles'))}" />
+            <button class="btn btn-sm" id="ideSearchBtn">⌕</button>
+          </div>
           <div class="file-list" id="ideFileList"></div>
+          <div id="ideFindingsPanel" style="border-top:1px solid var(--border);max-height:150px;overflow-y:auto;padding:6px;font-size:11.5px"></div>
         </div>
         <div class="ide-pane">
           <div class="ide-pane-header">
@@ -518,7 +528,9 @@
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn btn-sm" id="exportZipBtn">${esc(t('exportZip'))}</button>
               <button class="btn btn-sm" id="pushGhBtn">${esc(t('pushGithub'))}</button>
+              <button class="btn btn-sm" id="deployVercelBtn">${esc(t('deployVercel'))}</button>
               <button class="btn btn-sm" id="historyBtn">${esc(t('diffHistory'))}</button>
+              <button class="btn btn-sm btn-danger" id="delFileBtn">${esc(t('delete'))}</button>
               <button class="btn btn-sm btn-primary" id="saveFileBtn">${esc(t('saveFile'))}</button>
             </div>
           </div>
@@ -546,8 +558,50 @@
     initMonaco();
     refreshPreview();
 
+    const renderFindingsPanel = () => {
+      const panel = $('#ideFindingsPanel');
+      if (!panel) return;
+      const list = (state.data.findings || []).filter((f) => f.projectId === state.projectId);
+      if (!list.length) {
+        panel.innerHTML = `<div class="dim">Security: 0 findings</div>`;
+        return;
+      }
+      panel.innerHTML = `<div style="font-weight:700;margin-bottom:4px;color:#fca5a5">Security (${list.length})</div>` +
+        list.slice(0, 12).map((f) => `<div style="padding:3px 0;border-bottom:1px solid var(--border)"><span class="tag ${esc(f.severity)}">${esc(f.severity)}</span> <span class="mono">${esc(f.filePath)}:${f.lineNumber}</span> ${esc(f.title)}</div>`).join('');
+    };
+    renderFindingsPanel();
+
     $('#exportZipBtn').onclick = () => {
       window.location.href = `/api/projects/${encodeURIComponent(state.projectId)}/export.zip`;
+    };
+    $('#deployVercelBtn').onclick = () => {
+      showModal(`${t('deployVercel')}: ${state.projectId}`, `
+        <div class="form-grid">
+          <p class="muted" style="margin:0;font-size:12.5px">Requires server-side <code>VERCEL_TOKEN</code> in <code>.env</code>.</p>
+          <div class="form-field"><label>Vercel Project Name</label><input id="vcName" value="${esc(state.projectId)}" /></div>
+          <div class="form-field"><label>Target</label><select id="vcTarget"><option value="preview">preview</option><option value="production">production</option></select></div>
+          <button class="btn btn-primary" id="vcConfirmBtn">${esc(t('deployVercel'))}</button>
+        </div>`);
+      $('#vcConfirmBtn').onclick = async () => {
+        const btn = $('#vcConfirmBtn');
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/vercel/deploy`, {
+            method: 'POST',
+            body: JSON.stringify({
+              projectName: $('#vcName').value.trim() || state.projectId,
+              target: $('#vcTarget').value,
+              ambassadorApproved: true,
+            }),
+          });
+          $('#modalRoot').classList.add('hidden');
+          toast(`Deployed: ${res.url || res.readyState}`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      };
     };
     $('#pushGhBtn').onclick = () => {
       showModal(`${t('pushGithub')}: ${state.projectId}`, `
@@ -609,9 +663,51 @@
         toast(err.message, 'err');
       }
     };
+    $('#newFolderBtn').onclick = async () => {
+      const name = prompt('Relative folder path (e.g. assets/icons):');
+      if (!name) return;
+      try {
+        await api(`/api/projects/${state.projectId}/folder`, {
+          method: 'POST',
+          body: JSON.stringify({ path: name }),
+        });
+        toast(`Created folder ${name}`, 'ok');
+        await loadFiles();
+        renderFileList();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('#delFileBtn').onclick = async () => {
+      if (!state.activeFile) return;
+      if (!confirm(`Delete "${state.activeFile}"?`)) return;
+      try {
+        await api(`/api/projects/${state.projectId}/file?path=${encodeURIComponent(state.activeFile)}`, { method: 'DELETE' });
+        state.openTabs = state.openTabs.filter((p) => p !== state.activeFile);
+        state.activeFile = state.openTabs[0] || null;
+        await loadFiles();
+        renderIde();
+        toast('Deleted', 'ok');
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    };
+    $('#ideSearchBtn').onclick = async () => {
+      const q = $('#ideSearchInput').value.trim();
+      if (!q) return;
+      const matches = await api(`/api/projects/${state.projectId}/search?q=${encodeURIComponent(q)}`);
+      showModal(`Search: "${q}" (${matches.length})`, matches.length
+        ? matches.map((m) => `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:12px"><strong class="mono">${esc(m.path)}:${m.line}</strong><div class="muted mono">${esc(m.text)}</div></div>`).join('')
+        : `<p class="muted">${esc(t('empty'))}</p>`);
+    };
     $('#scanBtn').onclick = async () => {
       try {
         const res = await api(`/api/projects/${state.projectId}/scan`, { method: 'POST' });
+        state.data.findings = [
+          ...(state.data.findings || []).filter((f) => f.projectId !== state.projectId),
+          ...res.findings,
+        ];
+        renderFindingsPanel();
         toast(`Security scan: ${res.findings.length} finding(s)`, res.findings.length ? 'err' : 'ok');
       } catch (err) {
         toast(err.message, 'err');
@@ -621,8 +717,22 @@
       if (!state.activeFile) return;
       const hist = await api(`/api/projects/${state.projectId}/history?path=${encodeURIComponent(state.activeFile)}`);
       showModal(`History: ${state.activeFile}`, hist.length
-        ? hist.map((h) => `<div class="card" style="margin-bottom:8px"><div class="dim">v${h.version} · ${esc(h.actor)} · ${esc(h.timestamp)}</div><pre class="stream-box" style="height:120px">${esc(h.content.slice(0, 1200))}</pre></div>`).join('')
+        ? hist.map((h, i) => `<div class="card" style="margin-bottom:8px"><div class="row-between"><div class="dim">v${h.version} · ${esc(h.actor)} · ${esc(h.timestamp)}</div><button class="btn btn-sm btn-primary" data-restore-idx="${i}">${esc(t('restore'))}</button></div><pre class="stream-box" style="height:120px">${esc(h.content.slice(0, 1200))}</pre></div>`).join('')
         : `<p class="muted">${esc(t('empty'))}</p>`);
+      document.querySelectorAll('[data-restore-idx]').forEach((b) => {
+        b.onclick = async () => {
+          const snap = hist[Number(b.dataset.restoreIdx)];
+          if (!snap) return;
+          await api(`/api/projects/${state.projectId}/file`, {
+            method: 'PUT',
+            body: JSON.stringify({ path: state.activeFile, content: snap.content }),
+          });
+          $('#modalRoot').classList.add('hidden');
+          await openFile(state.activeFile);
+          refreshPreview();
+          toast(`Restored v${snap.version}`, 'ok');
+        };
+      });
     };
     $('#refreshPrevBtn').onclick = refreshPreview;
     document.querySelectorAll('[data-pw]').forEach((b) => {
@@ -739,7 +849,10 @@
     $('#view-approvals').innerHTML = `
       <div class="stack">
         <div class="card">
-          <h2 class="card-title" style="margin-bottom:12px">${esc(t('approvalsTitle'))}</h2>
+          <div class="card-header">
+            <h2 class="card-title">${esc(t('approvalsTitle'))}</h2>
+            <button class="btn btn-sm btn-primary" id="newApprovalBtn">${esc(t('newApproval'))}</button>
+          </div>
           ${approvals.length ? approvals.map((a) => `
             <div class="card" style="background:var(--bg-elevated);margin-bottom:10px">
               <div class="row-between">
@@ -749,9 +862,11 @@
               <div class="dim" style="margin:4px 0">Agent: ${esc(a.requestingAgent)} · Target: ${esc(a.targetSystem)} · Reversible: ${a.reversible ? 'Yes' : 'No'} · Est. Cost: $${Number(a.estimatedCostUsd || 0).toFixed(2)}</div>
               <p style="margin:6px 0">${esc(a.reason)} ${a.description ? `— ${esc(a.description)}` : ''}</p>
               ${a.risks ? `<div class="muted" style="font-size:12px">Risks: ${esc(a.risks)}</div>` : ''}
-              ${a.status === 'pending' ? `
-                <div style="display:flex;gap:8px;margin-top:10px">
+              ${a.ambassadorNote ? `<div class="dim" style="font-size:12px">Note: ${esc(a.ambassadorNote)}</div>` : ''}
+              ${a.status === 'pending' || a.status === 'clarification_requested' ? `
+                <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
                   <button class="btn btn-sm btn-success" data-decide="approved" data-id="${esc(a.id)}">${esc(t('approve'))}</button>
+                  <button class="btn btn-sm" data-decide="clarification_requested" data-id="${esc(a.id)}">${esc(t('clarify'))}</button>
                   <button class="btn btn-sm btn-danger" data-decide="rejected" data-id="${esc(a.id)}">${esc(t('reject'))}</button>
                 </div>` : ''}
             </div>`).join('') : `<div class="muted">${esc(t('empty'))}</div>`}
@@ -766,9 +881,40 @@
         </div>
       </div>`;
 
+    $('#newApprovalBtn').onclick = () => {
+      showModal(t('newApproval'), `
+        <div class="form-grid">
+          <div class="form-field"><label>Agent</label><select id="apAgent"><option value="widaa">widaa</option><option value="georgina">georgina</option></select></div>
+          <div class="form-field"><label>Action Name</label><input id="apName" placeholder="Deploy production site" /></div>
+          <div class="form-field"><label>Target System</label><input id="apTarget" value="vercel" /></div>
+          <div class="form-field"><label>Permission Scope</label><select id="apScope"><option value="deploy_access">deploy_access</option><option value="github_access">github_access</option><option value="db_write">db_write</option><option value="one_time">one_time</option></select></div>
+          <div class="form-field"><label>Reason</label><textarea id="apReason" rows="2"></textarea></div>
+          <button class="btn btn-primary" id="apCreateBtn">${esc(t('create'))}</button>
+        </div>`);
+      $('#apCreateBtn').onclick = async () => {
+        await api('/api/approvals', {
+          method: 'POST',
+          body: JSON.stringify({
+            projectId: state.projectId,
+            requestingAgent: $('#apAgent').value,
+            actionName: $('#apName').value.trim() || 'Requested Action',
+            targetSystem: $('#apTarget').value.trim() || 'external',
+            requiredPermissions: [$('#apScope').value],
+            reason: $('#apReason').value.trim(),
+          }),
+        });
+        $('#modalRoot').classList.add('hidden');
+        state.data = await api('/api/bootstrap');
+        renderApprovals();
+      };
+    };
     document.querySelectorAll('[data-decide]').forEach((btn) => {
       btn.onclick = async () => {
-        await api(`/api/approvals/${btn.dataset.id}/decide`, { method: 'POST', body: JSON.stringify({ decision: btn.dataset.decide }) });
+        const decision = btn.dataset.decide;
+        const note = decision === 'clarification_requested' ? (prompt('Clarification question:') || '') : '';
+        await api(`/api/approvals/${btn.dataset.id}/decide`, { method: 'POST', body: JSON.stringify({ decision, note }) });
+        state.data = await api('/api/bootstrap');
+        renderApprovals();
         toast('Decision recorded', 'ok');
       };
     });
@@ -887,7 +1033,7 @@
                   <span class="tag ${info.configured ? 'online' : 'pending'}">${esc(info.configured ? t('configured') : t('notConfigured'))}</span>
                 </div>
                 <p class="muted" style="font-size:12.5px;margin:6px 0">${esc(info.note)}</p>
-                ${(key === 'github' || key === 'vercel') ? `<button class="btn btn-sm" data-verify="${esc(key)}">${esc(t('verify'))}</button>` : ''}
+                <button class="btn btn-sm" data-verify="${esc(key)}">${esc(t('verify'))}</button>
               </div>`).join('')}
           </div>
         </div>

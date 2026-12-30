@@ -27,6 +27,11 @@ npm start
 ```bash
 npm test
 ```
+تعمل الاختبارات في مجلد مؤقت معزول بالكامل (`os.tmpdir()`) ولا تلمس `data/` أو `projects/`.
+
+## النشر السحابي
+- **Railway / Render / Docker (مُوصى به للتخزين الدائم):** يحتوي المشروع على `Dockerfile` و `railway.json` جاهزين للاستيراد المباشر من GitHub.
+- **Vercel Serverless:** يحتوي المشروع على `vercel.json` و `api/index.js`؛ عند التشغيل على Vercel يستخدم التخزين المؤقت `/tmp` تلقائياً. للتخزين الدائم، استخدم مخطط Supabase الجاهز في `supabase/migrations/001_initial_schema.sql`.
 
 ## الوثائق
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — المعمارية الكاملة وهيكل المجلدات وخارطة الطريق.

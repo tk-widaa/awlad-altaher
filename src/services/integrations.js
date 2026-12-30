@@ -75,6 +75,109 @@ class IntegrationsService {
     return { ok: true, username: data.user?.username, email: data.user?.email };
   }
 
+  async verifySupabase({ agentId = 'widaa' } = {}) {
+    const url = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+    if (!url || !key) {
+      throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured in .env.');
+    }
+    const res = await fetch(`${url}/rest/v1/`, {
+      headers: {
+        apikey: key,
+        authorization: `Bearer ${key}`,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      throw new Error(`Supabase API ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    }
+    this.auth.logAudit({ actor: agentId, action: 'integration.supabase.verified', target: url });
+    return { ok: true, url };
+  }
+
+  /**
+   * Deploys static/generated project files directly to Vercel via REST API v13.
+   * Server-side gated: requires explicit Ambassador approval OR active deploy_access grant.
+   */
+  async deployProjectToVercel({
+    agentId = 'ambassador',
+    projectId,
+    projectName,
+    files,
+    target = 'preview',
+    ambassadorApproved = false,
+  }) {
+    if (!process.env.VERCEL_TOKEN) {
+      throw new Error('VERCEL_TOKEN is not configured in .env.');
+    }
+    if (!Array.isArray(files) || !files.length) {
+      throw new Error('Project has no files to deploy.');
+    }
+
+    const deployName = String(projectName || projectId || 'awlad-site')
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60) || 'awlad-site';
+
+    if (!ambassadorApproved || target === 'production') {
+      if (!ambassadorApproved) {
+        this.auth.assertPermitted({
+          agentId,
+          scope: 'deploy_access',
+          projectId,
+          target: deployName,
+        });
+      }
+    }
+
+    const vercelFiles = files
+      .filter((f) => f && typeof f.path === 'string' && !f.path.includes('..'))
+      .slice(0, 60)
+      .map((f) => ({
+        file: f.path.replace(/^\/+/, '').replace(/\\/g, '/'),
+        data: String(f.content ?? ''),
+        encoding: 'utf-8',
+      }));
+
+    const res = await fetch('https://api.vercel.com/v13/deployments', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${process.env.VERCEL_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: deployName,
+        files: vercelFiles,
+        target: target === 'production' ? 'production' : undefined,
+        projectSettings: { framework: null },
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`Vercel Deploy API ${res.status}: ${(await res.text()).slice(0, 260)}`);
+    }
+
+    const data = await res.json();
+    const deployUrl = data.url ? `https://${data.url}` : '';
+    this.auth.logAudit({
+      actor: agentId,
+      action: 'integration.vercel.deployed',
+      target: `${deployName} (${target})`,
+      details: { projectId, deploymentId: data.id, url: deployUrl, filesCount: vercelFiles.length },
+    });
+
+    return {
+      ok: true,
+      id: data.id,
+      name: deployName,
+      target,
+      url: deployUrl,
+      readyState: data.readyState || 'QUEUED',
+    };
+  }
+
   /**
    * Pushes generated project files to a GitHub repository via REST Contents API.
    * Server-side gated: requires explicit Ambassador trigger OR active github_access grant.

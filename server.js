@@ -282,6 +282,22 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, result);
   }
 
+  const vercelDeployMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/vercel\/deploy$/);
+  if (vercelDeployMatch && method === 'POST') {
+    const projectId = vercelDeployMatch[1];
+    const body = await readJsonBody(req);
+    const files = workspace.readAllTextFiles(projectId, 60, 1500000);
+    const result = await integrations.deployProjectToVercel({
+      agentId: 'ambassador',
+      projectId,
+      projectName: body.projectName || projectId,
+      target: body.target === 'production' ? 'production' : 'preview',
+      files,
+      ambassadorApproved: Boolean(body.ambassadorApproved),
+    });
+    return sendJson(res, 200, result);
+  }
+
   // Orchestration: Website Build, 1:1 Chat, Group Chat, Abort
   if (method === 'POST' && pathname === '/api/build') {
     const body = await readJsonBody(req);
@@ -401,6 +417,9 @@ async function handleApi(req, res, url) {
   }
   if (method === 'POST' && pathname === '/api/integrations/vercel/verify') {
     return sendJson(res, 200, await integrations.verifyVercel());
+  }
+  if (method === 'POST' && pathname === '/api/integrations/supabase/verify') {
+    return sendJson(res, 200, await integrations.verifySupabase());
   }
 
   return sendJson(res, 404, { error: 'API endpoint not found' });
