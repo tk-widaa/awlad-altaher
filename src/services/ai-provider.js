@@ -6,10 +6,10 @@
  */
 
 const DEFAULT_MODELS = {
-  anthropic: 'claude-sonnet-4-20250514',
+  anthropic: 'claude-sonnet-5-6',
   openai: 'gpt-4o',
-  gemini: 'gemini-2.5-flash',
-  openrouter: 'anthropic/claude-sonnet-4',
+  gemini: 'gemini-3.5-flash-lite',
+  openrouter: 'anthropic/claude-sonnet-5-6',
   custom: 'llama3.2',
 };
 
