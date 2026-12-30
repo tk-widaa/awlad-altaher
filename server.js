@@ -474,4 +474,6 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, handleRequest };
+module.exports = handleRequest;
+module.exports.server = server;
+module.exports.handleRequest = handleRequest;
