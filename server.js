@@ -17,6 +17,7 @@ const { ProactiveService } = require('./src/services/proactive');
 const { IntegrationsService } = require('./src/services/integrations');
 const { scanFiles } = require('./src/services/security-scanner');
 const { safeResolve } = require('./src/utils/fs-safe');
+const { IS_SERVERLESS } = require('./src/utils/paths');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -143,6 +144,7 @@ async function handleApi(req, res, url) {
       settings: store.getPublicSettings(),
       integrations: integrations.getStatus(),
       auditChain: auth.verifyAuditChain(),
+      serverless: IS_SERVERLESS,
     });
   }
 
@@ -247,6 +249,37 @@ async function handleApi(req, res, url) {
     store.setFindingsForProject(projectId, findings);
     auth.logAudit({ actor: 'ambassador', action: 'security.scan', target: projectId, details: { findings: findings.length } });
     return sendJson(res, 200, { projectId, findings });
+  }
+
+  const exportMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/export\.zip$/);
+  if (exportMatch && method === 'GET') {
+    const projectId = exportMatch[1];
+    const { filename, fileCount, buffer } = workspace.exportZipBuffer(projectId);
+    auth.logAudit({ actor: 'ambassador', action: 'project.exported', target: projectId, details: { filename, fileCount } });
+    setSecurityHeaders(res);
+    res.writeHead(200, {
+      'content-type': 'application/zip',
+      'content-disposition': `attachment; filename="${filename}"`,
+      'content-length': buffer.length,
+    });
+    return res.end(buffer);
+  }
+
+  const ghPushMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/github\/push$/);
+  if (ghPushMatch && method === 'POST') {
+    const projectId = ghPushMatch[1];
+    const body = await readJsonBody(req);
+    const files = workspace.readAllTextFiles(projectId, 40, 500000);
+    const result = await integrations.pushProjectToGithub({
+      agentId: 'ambassador',
+      projectId,
+      repo: body.repo,
+      branch: body.branch || 'main',
+      commitMessage: body.commitMessage,
+      files,
+      ambassadorApproved: Boolean(body.ambassadorApproved),
+    });
+    return sendJson(res, 200, result);
   }
 
   // Orchestration: Website Build, 1:1 Chat, Group Chat, Abort
@@ -373,7 +406,7 @@ async function handleApi(req, res, url) {
   return sendJson(res, 404, { error: 'API endpoint not found' });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname.startsWith('/api/')) {
@@ -406,7 +439,9 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     sendJson(res, 400, { error: err.message || 'Internal error' });
   }
-});
+}
+
+const server = http.createServer(handleRequest);
 
 if (require.main === module) {
   proactive.start();
@@ -420,4 +455,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server };
+module.exports = { server, handleRequest };

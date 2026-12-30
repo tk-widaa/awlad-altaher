@@ -515,7 +515,9 @@
         <div class="ide-pane">
           <div class="ide-pane-header">
             <span class="mono">${esc(state.activeFile || 'editor')}</span>
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-sm" id="exportZipBtn">${esc(t('exportZip'))}</button>
+              <button class="btn btn-sm" id="pushGhBtn">${esc(t('pushGithub'))}</button>
               <button class="btn btn-sm" id="historyBtn">${esc(t('diffHistory'))}</button>
               <button class="btn btn-sm btn-primary" id="saveFileBtn">${esc(t('saveFile'))}</button>
             </div>
@@ -543,6 +545,41 @@
     renderTabs();
     initMonaco();
     refreshPreview();
+
+    $('#exportZipBtn').onclick = () => {
+      window.location.href = `/api/projects/${encodeURIComponent(state.projectId)}/export.zip`;
+    };
+    $('#pushGhBtn').onclick = () => {
+      showModal(`${t('pushGithub')}: ${state.projectId}`, `
+        <div class="form-grid">
+          <p class="muted" style="margin:0;font-size:12.5px">Requires server-side <code>GITHUB_TOKEN</code> in <code>.env</code>.</p>
+          <div class="form-field"><label>Repository (owner/repo)</label><input id="ghRepo" placeholder="tk-widaa/my-site" /></div>
+          <div class="form-field"><label>Branch</label><input id="ghBranch" value="main" /></div>
+          <div class="form-field"><label>Commit message</label><input id="ghMsg" value="Update ${esc(state.projectId)} from AWLAD ALTAHER" /></div>
+          <button class="btn btn-primary" id="ghConfirmBtn">${esc(t('pushGithub'))}</button>
+        </div>`);
+      $('#ghConfirmBtn').onclick = async () => {
+        const btn = $('#ghConfirmBtn');
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(state.projectId)}/github/push`, {
+            method: 'POST',
+            body: JSON.stringify({
+              repo: $('#ghRepo').value.trim(),
+              branch: $('#ghBranch').value.trim() || 'main',
+              commitMessage: $('#ghMsg').value.trim(),
+              ambassadorApproved: true,
+            }),
+          });
+          $('#modalRoot').classList.add('hidden');
+          toast(`Pushed ${res.files.length} file(s) to ${res.repo}`, 'ok');
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    };
 
     $('#saveFileBtn').onclick = async () => {
       if (!state.activeFile) return;

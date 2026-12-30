@@ -4,8 +4,9 @@ const path = require('path');
 const crypto = require('crypto');
 const EventEmitter = require('events');
 const { ensureDir, readJson, writeJsonAtomic } = require('../utils/fs-safe');
+const { getDataDir } = require('../utils/paths');
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+const DATA_DIR = getDataDir();
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 

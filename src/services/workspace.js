@@ -4,9 +4,11 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { ensureDir, readJson, writeJsonAtomic, safeResolve, sanitizeSlug } = require('../utils/fs-safe');
+const { getProjectsDir } = require('../utils/paths');
+const { buildZipBuffer } = require('../utils/zip');
 const { DATA_DIR } = require('./store');
 
-const PROJECTS_ROOT = path.join(process.cwd(), 'projects');
+const PROJECTS_ROOT = getProjectsDir();
 const META_FILE = path.join(DATA_DIR, 'workspace-meta.json');
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_BYTES) || 300 * 1024;
 const MAX_FILES_PER_RUN = Number(process.env.MAX_FILES_PER_RUN) || 40;
@@ -299,6 +301,23 @@ class WorkspaceService {
     const { abs } = safeResolve(root, cleaned);
     if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) return null;
     return abs;
+  }
+
+  exportZipBuffer(projectId) {
+    const root = this.ensureProjectDir(projectId);
+    const files = this.listFiles(projectId);
+    const entries = files.map((f) => {
+      const { abs } = safeResolve(root, f.path);
+      return {
+        name: f.path,
+        data: fs.readFileSync(abs),
+      };
+    });
+    return {
+      filename: `${sanitizeSlug(projectId)}.zip`,
+      fileCount: entries.length,
+      buffer: buildZipBuffer(entries),
+    };
   }
 }
 
