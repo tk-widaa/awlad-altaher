@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AWLAD ALTAHER | أولاد الطاهر</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="28" height="28" fill="none">
+            <rect x="2" y="2" width="32" height="32" rx="9" fill="url(#ag)" />
+            <path d="M11 24L18 10L25 24M13.5 19.5H22.5" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            <defs>
+              <linearGradient id="ag" x1="0" y1="0" x2="36" y2="36">
+                <stop stop-color="#6366f1" />
+                <stop offset="1" stop-color="#10b981" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <strong data-i18n="brandName">أولاد الطاهر</strong>
+          <span data-i18n="brandSub">منصة الهندسة الذاتية</span>
+        </div>
+      </div>
+
+      <div class="project-picker">
+        <label for="projectSelect" data-i18n="activeProject">المشروع النشط</label>
+        <div class="project-row">
+          <select id="projectSelect"></select>
+          <button class="icon-btn" id="newProjectBtn" title="New Project">+</button>
+        </div>
+      </div>
+
+      <nav class="nav" id="navMenu">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-dot"></span><span data-i18n="navDashboard">لوحة القيادة</span>
+        </button>
+        <button class="nav-item" data-view="builder">
+          <span class="nav-dot"></span><span data-i18n="navBuilder">بناء موقع بالذكاء</span>
+        </button>
+        <button class="nav-item" data-view="ide">
+          <span class="nav-dot"></span><span data-i18n="navIde">بيئة التطوير (IDE)</span>
+        </button>
+        <button class="nav-item" data-view="chat">
+          <span class="nav-dot"></span><span data-i18n="navChat">المحادثات والفريق</span>
+        </button>
+        <button class="nav-item" data-view="inbox">
+          <span class="nav-dot"></span><span data-i18n="navInbox">صندوق المبادرات</span>
+          <span class="badge hidden" id="inboxBadge">0</span>
+        </button>
+        <button class="nav-item" data-view="approvals">
+          <span class="nav-dot"></span><span data-i18n="navApprovals">الموافقات والصلاحيات</span>
+          <span class="badge warn hidden" id="approvalsBadge">0</span>
+        </button>
+        <button class="nav-item" data-view="memories">
+          <span class="nav-dot"></span><span data-i18n="navMemories">الذاكرة والتدقيق</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-dot"></span><span data-i18n="navSettings">الإعدادات والتكاملات</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="ambassador-card">
+          <div class="amb-avatar">W</div>
+          <div>
+            <strong data-i18n="ambassadorName">وداعه</strong>
+            <span data-i18n="ambassadorTitle">السفير — المالك</span>
+          </div>
+        </div>
+        <button class="lang-btn" id="langToggle">EN</button>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu" id="mobileMenuBtn" aria-label="Menu">☰</button>
+          <h1 id="pageTitle" data-i18n="navDashboard">لوحة القيادة</h1>
+        </div>
+        <div class="topbar-right">
+          <div class="pill" id="sseStatus"><span class="status-dot"></span><span data-i18n="liveConnected">متصل</span></div>
+          <div class="pill mono" id="usagePill">0 / 1M</div>
+        </div>
+      </header>
+
+      <div id="providerBanner" class="banner hidden"></div>
+
+      <!-- Views Container -->
+      <section class="view active" id="view-dashboard"></section>
+      <section class="view" id="view-builder"></section>
+      <section class="view" id="view-ide"></section>
+      <section class="view" id="view-chat"></section>
+      <section class="view" id="view-inbox"></section>
+      <section class="view" id="view-approvals"></section>
+      <section class="view" id="view-memories"></section>
+      <section class="view" id="view-settings"></section>
+    </main>
+  </div>
+
+  <!-- Modal / Toast -->
+  <div id="modalRoot" class="modal-backdrop hidden"></div>
+  <div id="toastRoot" class="toast-stack"></div>
+
+  <!-- Monaco Editor AMD Loader -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.2/min/vs/loader.min.js" defer></script>
+  <script src="/i18n.js" defer></script>
+  <script src="/app.js" defer></script>
+</body>
+</html>

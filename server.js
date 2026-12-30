@@ -3,283 +3,421 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-const { AGENTS } = require('./agents');
+const { loadEnvFile } = require('./src/utils/env');
+loadEnvFile();
+
+const { AGENT_LIST } = require('./src/agents');
+const { Store } = require('./src/services/store');
+const { AIProviderService } = require('./src/services/ai-provider');
+const { MemoryService } = require('./src/services/memory');
+const { AuthorizationService } = require('./src/services/authorization');
+const { WorkspaceService } = require('./src/services/workspace');
+const { OrchestratorService } = require('./src/services/orchestrator');
+const { ProactiveService } = require('./src/services/proactive');
+const { IntegrationsService } = require('./src/services/integrations');
+const { scanFiles } = require('./src/services/security-scanner');
+const { safeResolve } = require('./src/utils/fs-safe');
 
 const PORT = Number(process.env.PORT) || 3000;
-const API_KEY = process.env.ANTHROPIC_API_KEY || '';
-const DAILY_TOKEN_BUDGET = Number(process.env.DAILY_TOKEN_BUDGET) || 500000;
-const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT) || 3;
-const MAX_FILES_PER_RUN = 40;
-const MAX_FILE_BYTES = 200 * 1024;
-const PROJECTS_DIR = path.join(__dirname, 'projects');
+const HOST = process.env.HOST || '127.0.0.1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.md': 'text/markdown; charset=utf-8',
+  '.sql': 'text/plain; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2',
 };
 
-// ---------- الحالة ----------
-const runs = new Map();
-const budget = { day: todayKey(), tokens: 0 };
-let running = 0;
-const waiting = [];
+// ---------- Initialize Services ----------
+const store = new Store();
+const ai = new AIProviderService(store);
+const memory = new MemoryService(store);
+const auth = new AuthorizationService(store);
+const workspace = new WorkspaceService(store, auth);
+const orchestrator = new OrchestratorService({ store, ai, memory, auth, workspace });
+const proactive = new ProactiveService({ store, ai, memory, workspace, auth });
+const integrations = new IntegrationsService(auth);
 
-function todayKey() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function budgetLeft() {
-  if (budget.day !== todayKey()) {
-    budget.day = todayKey();
-    budget.tokens = 0;
-  }
-  return DAILY_TOKEN_BUDGET - budget.tokens;
-}
-
-// حد أقصى للتشغيل المتزامن: الباقي ينتظر في الطابور
-function acquireSlot() {
-  if (running < MAX_CONCURRENT) {
-    running++;
-    return Promise.resolve();
-  }
-  return new Promise((resolve) => waiting.push(resolve));
-}
-
-function releaseSlot() {
-  const next = waiting.shift();
-  if (next) next();
-  else running--;
-}
-
-function addLog(run, msg) {
-  run.log.push(`${new Date().toLocaleTimeString('ar-EG')}  ${msg}`);
-}
-
-// ---------- استدعاء النموذج ----------
-async function callModel(agent, task) {
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': API_KEY,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: agent.model,
-      max_tokens: agent.maxTokens,
-      system: agent.system,
-      messages: [{ role: 'user', content: task }],
-    }),
-    signal: AbortSignal.timeout(180000),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Anthropic API ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  }
-
-  const data = await res.json();
-  const text = (data.content || [])
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('');
-  const used = (data.usage?.input_tokens || 0) + (data.usage?.output_tokens || 0);
-  return { text, used };
-}
-
-// ---------- تحليل الرد ----------
-function parseAgentOutput(text) {
-  const t = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/, '').trim();
-  const start = t.indexOf('{');
-  const end = t.lastIndexOf('}');
-  if (start === -1 || end === -1) {
-    throw new Error(`الرد لا يحتوي JSON. بداية الرد: ${t.slice(0, 120)}`);
-  }
-  let obj;
-  try {
-    obj = JSON.parse(t.slice(start, end + 1));
-  } catch (e) {
-    throw new Error(`تعذّر تحليل JSON: ${e.message}`);
-  }
-  if (typeof obj.summary !== 'string' || !Array.isArray(obj.files)) {
-    throw new Error('شكل JSON غير متوقع (ينقص summary أو files)');
-  }
-  return obj;
-}
-
-// ---------- كتابة الملفات بأمان ----------
-function writeAgentFiles(run, agent, files) {
-  const base = path.join(PROJECTS_DIR, run.project, agent.folder);
-  fs.mkdirSync(base, { recursive: true });
-  const written = [];
-
-  for (const f of files.slice(0, MAX_FILES_PER_RUN)) {
-    if (!f || typeof f.path !== 'string' || typeof f.content !== 'string') continue;
-    if (path.isAbsolute(f.path)) {
-      addLog(run, `رفض مساراً مطلقاً: ${f.path}`);
-      continue;
+// ---------- SSE Clients ----------
+const sseClients = new Set();
+store.on('event', (event) => {
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch {
+      sseClients.delete(res);
     }
-    const target = path.resolve(base, f.path);
-    if (!target.startsWith(base + path.sep)) {
-      addLog(run, `رفض مساراً خارج مجلد الوكيل: ${f.path}`);
-      continue;
-    }
-    if (Buffer.byteLength(f.content, 'utf8') > MAX_FILE_BYTES) {
-      addLog(run, `تم تجاوز الحد لحجم الملف: ${f.path}`);
-      continue;
-    }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, f.content, 'utf8');
-    written.push(path.relative(PROJECTS_DIR, target));
   }
-  return written;
-}
+});
 
-// ---------- تشغيل وكيل واحد ----------
-async function runAgent(run, agent) {
-  await acquireSlot();
-  try {
-    if (!API_KEY) throw new Error('ANTHROPIC_API_KEY غير مضبوط');
-    if (budgetLeft() <= 0) throw new Error('تجاوزت الميزانية اليومية للتوكنز');
-
-    run.status = 'working';
-    addLog(run, `بدأ ${agent.nameAr} العمل`);
-
-    const { text, used } = await callModel(agent, run.task);
-    budget.tokens += used;
-    addLog(run, `اكتمل الرد (${used} توكن)`);
-
-    const parsed = parseAgentOutput(text);
-    run.files = writeAgentFiles(run, agent, parsed.files);
-    run.summary = parsed.summary;
-    run.status = 'done';
-    addLog(run, `كتب ${run.files.length} ملف`);
-  } catch (err) {
-    run.status = 'failed';
-    run.error = err.message;
-    addLog(run, `فشل: ${err.message}`);
-  } finally {
-    releaseSlot();
+// ---------- HTTP Helpers ----------
+function setSecurityHeaders(res, { allowIframe = false } = {}) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (!allowIframe) {
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   }
 }
 
-// ---------- HTTP ----------
-function sendJson(res, code, obj) {
-  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(obj));
+function sendJson(res, status, data) {
+  setSecurityHeaders(res);
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
 }
 
-function readBody(req) {
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let data = '';
+    let body = '';
     req.on('data', (chunk) => {
-      data += chunk;
-      if (data.length > 1e6) {
-        reject(new Error('الطلب كبير جداً'));
+      body += chunk;
+      if (Buffer.byteLength(body, 'utf8') > maxBytes) {
+        reject(new Error('Request payload too large'));
         req.destroy();
       }
     });
     req.on('end', () => {
       try {
-        resolve(data ? JSON.parse(data) : {});
+        resolve(body ? JSON.parse(body) : {});
       } catch {
-        reject(new Error('JSON غير صالح في الطلب'));
+        reject(new Error('Invalid JSON request body'));
       }
     });
+    req.on('error', reject);
   });
 }
 
-function serveStatic(pathname, res) {
-  const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
-  const file = path.resolve(PUBLIC_DIR, rel);
-  if (!file.startsWith(PUBLIC_DIR + path.sep)) {
-    res.writeHead(403);
-    return res.end();
-  }
-  fs.readFile(file, (err, data) => {
+function serveFile(res, absPath, { allowIframe = false } = {}) {
+  fs.readFile(absPath, (err, content) => {
     if (err) {
-      res.writeHead(404);
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       return res.end('Not found');
     }
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
-    res.end(data);
+    setSecurityHeaders(res, { allowIframe });
+    if (allowIframe) {
+      // Sandboxed preview isolation header
+      res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com;");
+    }
+    const ext = path.extname(absPath).toLowerCase();
+    res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream' });
+    res.end(content);
   });
+}
+
+// ---------- Request Router ----------
+async function handleApi(req, res, url) {
+  const { pathname, searchParams } = url;
+  const method = req.method;
+
+  // Bootstrap snapshot
+  if (method === 'GET' && pathname === '/api/bootstrap') {
+    return sendJson(res, 200, {
+      agents: AGENT_LIST.map(({ baseSystemPrompt, ...meta }) => ({
+        ...meta,
+        status: store.state.agentStatus[meta.id],
+        configured: ai.hasConfiguredProvider(meta.id),
+        runtime: ai.resolveAgentConfig(meta.id).provider,
+        model: ai.resolveAgentConfig(meta.id).model,
+      })),
+      projects: workspace.listProjects(),
+      runs: store.state.runs.slice(0, 60),
+      tasks: store.state.tasks.slice(0, 60),
+      messages: store.state.messages.slice(-200),
+      inbox: store.state.inbox.slice(0, 100),
+      approvals: auth.listApprovals().slice(0, 100),
+      grants: auth.listGrants().slice(0, 100),
+      findings: store.state.findings.slice(-200),
+      usage: store.getUsageSnapshot(),
+      settings: store.getPublicSettings(),
+      integrations: integrations.getStatus(),
+      auditChain: auth.verifyAuditChain(),
+    });
+  }
+
+  // Real-time SSE Stream
+  if (method === 'GET' && pathname === '/api/events') {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+    });
+    res.write(': connected\n\n');
+    sseClients.add(res);
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 25000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    });
+    return;
+  }
+
+  // Settings
+  if (method === 'GET' && pathname === '/api/settings') {
+    return sendJson(res, 200, store.getPublicSettings());
+  }
+  if (method === 'PUT' && pathname === '/api/settings') {
+    const body = await readJsonBody(req);
+    const updated = store.updateSettings(body);
+    proactive.start();
+    auth.logAudit({ actor: 'ambassador', action: 'settings.updated', target: 'platform' });
+    return sendJson(res, 200, updated);
+  }
+
+  // Projects
+  if (method === 'GET' && pathname === '/api/projects') {
+    return sendJson(res, 200, workspace.listProjects());
+  }
+  if (method === 'POST' && pathname === '/api/projects') {
+    const body = await readJsonBody(req);
+    const project = workspace.createProject(body);
+    return sendJson(res, 201, project);
+  }
+
+  // Project Files
+  const filesMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/files$/);
+  if (filesMatch && method === 'GET') {
+    return sendJson(res, 200, workspace.listFiles(filesMatch[1]));
+  }
+
+  const fileMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/file$/);
+  if (fileMatch) {
+    const projectId = fileMatch[1];
+    if (method === 'GET') {
+      const rel = searchParams.get('path') || '';
+      return sendJson(res, 200, workspace.readFile(projectId, rel));
+    }
+    if (method === 'PUT') {
+      const body = await readJsonBody(req);
+      const result = workspace.writeFile(projectId, body.path, body.content, { actor: 'ambassador', force: true });
+      return sendJson(res, 200, result);
+    }
+    if (method === 'DELETE') {
+      const rel = searchParams.get('path') || '';
+      return sendJson(res, 200, workspace.deleteFile(projectId, rel, { actor: 'ambassador' }));
+    }
+  }
+
+  const folderMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/folder$/);
+  if (folderMatch && method === 'POST') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 201, workspace.createFolder(folderMatch[1], body.path));
+  }
+
+  const unlockMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/unlock$/);
+  if (unlockMatch && method === 'POST') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, workspace.unlockFile(unlockMatch[1], body.path));
+  }
+
+  const historyMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/history$/);
+  if (historyMatch && method === 'GET') {
+    const rel = searchParams.get('path') || '';
+    return sendJson(res, 200, workspace.getHistory(historyMatch[1], rel));
+  }
+
+  const searchMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/search$/);
+  if (searchMatch && method === 'GET') {
+    const q = searchParams.get('q') || '';
+    return sendJson(res, 200, workspace.search(searchMatch[1], q));
+  }
+
+  const scanMatch = pathname.match(/^\/api\/projects\/([a-z0-9-]+)\/scan$/);
+  if (scanMatch && method === 'POST') {
+    const projectId = scanMatch[1];
+    const files = workspace.readAllTextFiles(projectId);
+    const findings = scanFiles(projectId, files);
+    store.setFindingsForProject(projectId, findings);
+    auth.logAudit({ actor: 'ambassador', action: 'security.scan', target: projectId, details: { findings: findings.length } });
+    return sendJson(res, 200, { projectId, findings });
+  }
+
+  // Orchestration: Website Build, 1:1 Chat, Group Chat, Abort
+  if (method === 'POST' && pathname === '/api/build') {
+    const body = await readJsonBody(req);
+    const run = orchestrator.startWebsiteBuild({
+      projectId: body.projectId || 'awlad-demo',
+      prompt: body.prompt,
+      allowAutoFix: body.allowAutoFix !== false,
+      forceOverwrite: Boolean(body.forceOverwrite),
+    });
+    return sendJson(res, 202, run);
+  }
+
+  if (method === 'POST' && pathname === '/api/chat') {
+    const body = await readJsonBody(req);
+    const result = await orchestrator.chat(body);
+    return sendJson(res, 200, result);
+  }
+
+  if (method === 'POST' && pathname === '/api/group-chat') {
+    const body = await readJsonBody(req);
+    const result = await orchestrator.groupChat(body);
+    return sendJson(res, 200, result);
+  }
+
+  const abortMatch = pathname.match(/^\/api\/runs\/([a-z0-9-]+)\/abort$/i);
+  if (abortMatch && method === 'POST') {
+    const ok = orchestrator.abortRun(abortMatch[1]);
+    return sendJson(res, ok ? 200 : 404, { aborted: ok });
+  }
+
+  // Memories
+  const memMatch = pathname.match(/^\/api\/memories\/(widaa|georgina)$/);
+  if (memMatch) {
+    const agentId = memMatch[1];
+    if (method === 'GET') {
+      return sendJson(res, 200, memory.list(agentId, {
+        projectId: searchParams.get('projectId') || null,
+        query: searchParams.get('q') || '',
+      }));
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody(req);
+      const created = memory.add(agentId, body);
+      return sendJson(res, 201, created || { duplicate: true });
+    }
+  }
+  const memDelMatch = pathname.match(/^\/api\/memories\/(widaa|georgina)\/([a-z0-9-]+)$/i);
+  if (memDelMatch && method === 'DELETE') {
+    return sendJson(res, 200, { deleted: memory.delete(memDelMatch[1], memDelMatch[2]) });
+  }
+
+  // Inbox
+  if (method === 'GET' && pathname === '/api/inbox') {
+    return sendJson(res, 200, store.state.inbox);
+  }
+  const inboxMatch = pathname.match(/^\/api\/inbox\/([a-z0-9-]+)$/i);
+  if (inboxMatch && method === 'PATCH') {
+    const item = store.state.inbox.find((i) => i.id === inboxMatch[1]);
+    if (!item) return sendJson(res, 404, { error: 'Inbox item not found' });
+    const body = await readJsonBody(req);
+    if (typeof body.status === 'string') item.status = body.status;
+    if (typeof body.reply === 'string') {
+      item.reply = body.reply;
+      item.status = 'replied';
+      store.addMessage({
+        projectId: item.projectId || 'awlad-demo',
+        channel: item.agentId,
+        sender: 'ambassador',
+        recipient: item.agentId,
+        content: `[Reply to "${item.title}"]: ${body.reply}`,
+      });
+    }
+    store.saveState();
+    store.emitEvent('inbox', item);
+    return sendJson(res, 200, item);
+  }
+
+  // Proactive Manual Trigger
+  if (method === 'POST' && pathname === '/api/proactive/run') {
+    const body = await readJsonBody(req);
+    const result = await proactive.runCycle(body || {});
+    return sendJson(res, 200, result);
+  }
+
+  // Approvals & Permissions
+  if (method === 'GET' && pathname === '/api/approvals') {
+    return sendJson(res, 200, auth.listApprovals());
+  }
+  if (method === 'POST' && pathname === '/api/approvals') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 201, auth.createApprovalRequest(body));
+  }
+  const apprDecideMatch = pathname.match(/^\/api\/approvals\/([a-z0-9-]+)\/decide$/i);
+  if (apprDecideMatch && method === 'POST') {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, auth.decideApproval(apprDecideMatch[1], body));
+  }
+  const grantRevokeMatch = pathname.match(/^\/api\/grants\/([a-z0-9-]+)\/revoke$/i);
+  if (grantRevokeMatch && method === 'POST') {
+    return sendJson(res, 200, auth.revokeGrant(grantRevokeMatch[1]));
+  }
+
+  // Audit Log
+  if (method === 'GET' && pathname === '/api/audit') {
+    return sendJson(res, 200, {
+      entries: auth.getAuditLog(200),
+      integrity: auth.verifyAuditChain(),
+    });
+  }
+
+  // Integrations
+  if (method === 'GET' && pathname === '/api/integrations') {
+    return sendJson(res, 200, integrations.getStatus());
+  }
+  if (method === 'POST' && pathname === '/api/integrations/github/verify') {
+    return sendJson(res, 200, await integrations.verifyGithub());
+  }
+  if (method === 'POST' && pathname === '/api/integrations/vercel/verify') {
+    return sendJson(res, 200, await integrations.verifyVercel());
+  }
+
+  return sendJson(res, 404, { error: 'API endpoint not found' });
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
   try {
-    if (req.method === 'GET' && url.pathname === '/api/agents') {
-      return sendJson(res, 200, AGENTS.map(({ system, ...meta }) => meta));
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (url.pathname.startsWith('/api/')) {
+      return await handleApi(req, res, url);
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/runs') {
-      const list = [...runs.values()].slice(-100).reverse();
-      return sendJson(res, 200, list);
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/usage') {
-      return sendJson(res, 200, {
-        day: budget.day,
-        tokensUsed: budget.tokens,
-        dailyLimit: DAILY_TOKEN_BUDGET,
-        running,
-        queued: waiting.length,
-        maxConcurrent: MAX_CONCURRENT,
-      });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/run') {
-      const body = await readBody(req);
-      const task = String(body.task || '').trim();
-      if (!task) return sendJson(res, 400, { error: 'اكتب المهمة أولاً' });
-      if (task.length > 4000) return sendJson(res, 400, { error: 'المهمة طويلة جداً (الحد 4000 حرف)' });
-
-      const requested = Array.isArray(body.agents) ? body.agents : [];
-      const selected = AGENTS.filter((a) => requested.includes(a.id));
-      if (!selected.length) return sendJson(res, 400, { error: 'اختر وكيلاً واحداً على الأقل' });
-
-      const project = /^[a-z0-9-]{1,40}$/.test(body.project || '') ? body.project : 'default';
-
-      const created = selected.map((agent) => {
-        const run = {
-          id: crypto.randomUUID(),
-          agent: agent.id,
-          agentName: agent.nameAr,
-          project,
-          task,
-          status: 'queued',
-          summary: '',
-          files: [],
-          error: '',
-          log: [],
-          createdAt: new Date().toISOString(),
-        };
-        runs.set(run.id, run);
-        return { run, agent };
-      });
-
-      // كل الوكلاء يبدؤون في نفس اللحظة، والمحدد MAX_CONCURRENT يتحكم بعدد من يعمل فعلياً
-      for (const { run, agent } of created) {
-        runAgent(run, agent);
+    // Live Sandboxed Project Preview: /preview/<projectId>/...
+    const previewMatch = url.pathname.match(/^\/preview\/([a-z0-9-]+)(\/.*)?$/);
+    if (previewMatch && req.method === 'GET') {
+      const abs = workspace.resolvePreviewFile(previewMatch[1], previewMatch[2] || '/');
+      if (!abs) {
+        res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' });
+        return res.end('<body style="background:#0b0f17;color:#94a3b8;font-family:sans-serif;padding:2rem;">No index.html yet in this project.</body>');
       }
-
-      return sendJson(res, 202, { runs: created.map(({ run }) => run.id) });
+      return serveFile(res, abs, { allowIframe: true });
     }
 
-    if (req.method === 'GET') return serveStatic(url.pathname, res);
+    // Static app assets from public/
+    if (req.method === 'GET') {
+      const rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+      const { abs } = safeResolve(PUBLIC_DIR, rel);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        return serveFile(res, abs);
+      }
+      return serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
+    }
 
     res.writeHead(404);
     res.end('Not found');
   } catch (err) {
-    sendJson(res, 400, { error: err.message });
+    sendJson(res, 400, { error: err.message || 'Internal error' });
   }
 });
 
-fs.mkdirSync(PROJECTS_DIR, { recursive: true });
-server.listen(PORT, () => {
-  console.log(`أولاد الطاهر تعمل على http://localhost:${PORT}`);
-  if (!API_KEY) console.log('تنبيه: ANTHROPIC_API_KEY غير مضبوط، التشغيل سيفشل حتى تضبطه.');
-});
+if (require.main === module) {
+  proactive.start();
+  server.listen(PORT, HOST, () => {
+    console.log(`AWLAD ALTAHER (اولاد الطاهر) running at http://${HOST}:${PORT}`);
+    console.log(`Agents ready: ${AGENT_LIST.map((a) => a.name).join(' & ')}`);
+    const anyKey = ['widaa', 'georgina'].some((id) => ai.hasConfiguredProvider(id));
+    if (!anyKey) {
+      console.log('Notice: No AI provider key configured yet. Open Settings in the UI or add keys to .env.');
+    }
+  });
+}
+
+module.exports = { server };
