@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>أولاد الطاهر | لوحة السفير</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #141821; --line: #232a38; --text: #e8ebf2;
+    --muted: #8b93a7; --accent: #7c9cff; --ok: #4ade80; --bad: #f87171; --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, "Segoe UI", Tahoma, sans-serif; line-height: 1.7; }
+  header { padding: 20px 28px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+  .agent { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line); border-radius: 10px; padding: 12px; cursor: pointer; }
+  .agent input { margin-top: 8px; }
+  .agent b { display: block; }
+  textarea, input[type=text] { width: 100%; background: #0e1118; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 12px; font: inherit; }
+  textarea { min-height: 110px; resize: vertical; }
+  input[type=text] { max-width: 240px; }
+  button { background: var(--accent); color: #0b0d12; border: 0; border-radius: 10px; padding: 11px 22px; font: inherit; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  .run { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-top: 12px; }
+  .run-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--line); }
+  .s-queued .badge { color: var(--muted); }
+  .s-working .badge { color: var(--warn); }
+  .s-done .badge { color: var(--ok); }
+  .s-failed .badge { color: var(--bad); }
+  ul { margin: 8px 0; padding-inline-start: 20px; }
+  pre { background: #0e1118; border-radius: 8px; padding: 10px; white-space: pre-wrap; font-size: 12px; color: var(--muted); max-height: 180px; overflow: auto; direction: ltr; text-align: left; }
+  .err { color: var(--bad); }
+  .empty { color: var(--muted); text-align: center; padding: 24px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>أولاد الطاهر <span class="muted">| لوحة السفير</span></h1>
+    <div class="muted">الملك وداعة: السفير · الفريق يعمل بالتوازي</div>
+  </div>
+  <div class="muted" id="usage">جارٍ التحميل...</div>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>الفريق</h2>
+    <div class="agents" id="agents"></div>
+  </section>
+
+  <section class="panel">
+    <h2>المهمة</h2>
+    <textarea id="task" placeholder="مثال: صفحة هبوط لمقهى في الرياض، بألوان دافئة، فيها قائمة مشروبات وزر حجز"></textarea>
+    <div class="row">
+      <label class="muted">المشروع:
+        <input type="text" id="project" value="default" placeholder="my-project">
+      </label>
+      <button id="start">ابدأ بالتوازي</button>
+      <span class="err" id="formError"></span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>النشاط</h2>
+    <div id="runs"><div class="empty">لا يوجد نشاط بعد</div></div>
+  </section>
+</main>
+
+<script>
+const STATUS_AR = { queued: 'في الطابور', working: 'يعمل', done: 'مكتمل', failed: 'فشل' };
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') node.className = v;
+    else node.textContent = v;
+  }
+  for (const c of children) node.appendChild(c);
+  return node;
+}
+
+async function loadAgents() {
+  const agents = await fetch('/api/agents').then((r) => r.json());
+  const box = $('agents');
+  box.replaceChildren();
+  for (const a of agents) {
+    const input = el('input', {});
+    input.type = 'checkbox';
+    input.value = a.id;
+    input.checked = a.id === 'othman';
+    const label = el('label', { class: 'agent' }, [
+      input,
+      el('div', {}, [el('b', {}, [`${a.nameAr} · ${a.name}`]), el('span', { class: 'muted' }, [a.title])]),
+    ]);
+    box.appendChild(label);
+  }
+}
+
+function selectedAgents() {
+  return [...document.querySelectorAll('#agents input:checked')].map((i) => i.value);
+}
+
+function renderRun(run) {
+  const card = el('div', { class: `run s-${run.status}` });
+  const head = el('div', { class: 'run-head' }, [
+    el('b', {}, [run.agentName]),
+    el('span', { class: 'badge' }, [STATUS_AR[run.status] || run.status]),
+  ]);
+  card.appendChild(head);
+  card.appendChild(el('div', { class: 'muted' }, [`المشروع: ${run.project}`]));
+
+  if (run.summary) card.appendChild(el('p', {}, [run.summary]));
+  if (run.error) card.appendChild(el('p', { class: 'err' }, [run.error]));
+
+  if (run.files.length) {
+    const ul = el('ul', {});
+    for (const f of run.files) ul.appendChild(el('li', {}, [el('code', {}, [f])]));
+    card.appendChild(ul);
+  }
+
+  if (run.log.length) {
+    card.appendChild(el('pre', {}, [run.log.join('\n')]));
+  }
+  return card;
+}
+
+async function refreshRuns() {
+  const runs = await fetch('/api/runs').then((r) => r.json());
+  const box = $('runs');
+  if (!runs.length) {
+    box.replaceChildren(el('div', { class: 'empty' }, ['لا يوجد نشاط بعد']));
+    return;
+  }
+  box.replaceChildren(...runs.map(renderRun));
+}
+
+async function refreshUsage() {
+  const u = await fetch('/api/usage').then((r) => r.json());
+  $('usage').textContent =
+    `توكنز اليوم: ${u.tokensUsed.toLocaleString('ar-EG')} / ${u.dailyLimit.toLocaleString('ar-EG')} · ` +
+    `يعمل: ${u.running} · في الطابور: ${u.queued} · الحد المتزامن: ${u.maxConcurrent}`;
+}
+
+$('start').addEventListener('click', async () => {
+  $('formError').textContent = '';
+  const btn = $('start');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        task: $('task').value,
+        agents: selectedAgents(),
+        project: $('project').value.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'فشل الطلب');
+    await refreshRuns();
+  } catch (err) {
+    $('formError').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+loadAgents();
+refreshRuns();
+refreshUsage();
+setInterval(() => { refreshRuns(); refreshUsage(); }, 2000);
+</script>
+</body>
+</html>
