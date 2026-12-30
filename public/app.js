@@ -41,12 +41,36 @@
 
   async function api(url, opts = {}) {
     const res = await fetch(url, {
+      credentials: 'same-origin',
       headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
       ...opts,
     });
     const json = await res.json().catch(() => ({}));
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+      showLoginGate();
+      throw new Error(json.error || 'Authentication required');
+    }
     if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
     return json;
+  }
+
+  function showLoginGate(errorMsg = '') {
+    const gate = $('#loginGate');
+    if (gate) gate.classList.remove('hidden');
+    const err = $('#loginError');
+    if (err) {
+      if (errorMsg) {
+        err.textContent = errorMsg;
+        err.classList.remove('hidden');
+      } else {
+        err.classList.add('hidden');
+      }
+    }
+  }
+
+  function hideLoginGate() {
+    const gate = $('#loginGate');
+    if (gate) gate.classList.add('hidden');
   }
 
   function applyLang(lang) {
@@ -82,6 +106,15 @@
 
   async function bootstrap() {
     try {
+      const auth = await api('/api/auth/status');
+      const logoutBtn = $('#logoutBtn');
+      if (logoutBtn) logoutBtn.classList.toggle('hidden', !auth.enabled);
+      if (auth.enabled && !auth.authenticated) {
+        applyLang(state.lang);
+        showLoginGate();
+        return;
+      }
+      hideLoginGate();
       const data = await api('/api/bootstrap');
       state.data = data;
       if (data.settings?.ui?.language) {
@@ -1130,6 +1163,38 @@
         }
       };
     };
+
+    const loginForm = $('#loginForm');
+    if (loginForm) {
+      loginForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = $('#loginSubmitBtn');
+        const pw = $('#loginPassword').value;
+        btn.disabled = true;
+        try {
+          await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ password: pw }) });
+          $('#loginPassword').value = '';
+          hideLoginGate();
+          await bootstrap();
+        } catch (err) {
+          showLoginGate(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
+    const logoutBtn = $('#logoutBtn');
+    if (logoutBtn) {
+      logoutBtn.onclick = async () => {
+        try {
+          await api('/api/auth/logout', { method: 'POST' });
+          state.data = null;
+          showLoginGate();
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      };
+    }
 
     bootstrap();
   });

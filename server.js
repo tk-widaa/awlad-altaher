@@ -16,6 +16,7 @@ const { OrchestratorService } = require('./src/services/orchestrator');
 const { ProactiveService } = require('./src/services/proactive');
 const { IntegrationsService } = require('./src/services/integrations');
 const { SupabaseDB } = require('./src/services/supabase-db');
+const { AuthSessionService } = require('./src/services/auth-session');
 const { scanFiles } = require('./src/services/security-scanner');
 const { safeResolve } = require('./src/utils/fs-safe');
 const { IS_SERVERLESS } = require('./src/utils/paths');
@@ -43,6 +44,7 @@ const MIME = {
 };
 
 // ---------- Initialize Services ----------
+const authSession = new AuthSessionService();
 const supabaseDb = new SupabaseDB();
 const store = new Store();
 store.setDb(supabaseDb);
@@ -100,14 +102,22 @@ store.on('event', (event) => {
 function setSecurityHeaders(res, { allowIframe = false } = {}) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
   if (!allowIframe) {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com data:; img-src 'self' data: blob: https:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self';"
+    );
+  } else {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   }
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   setSecurityHeaders(res);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extraHeaders });
   res.end(JSON.stringify(data));
 }
 
@@ -153,6 +163,60 @@ function serveFile(res, absPath, { allowIframe = false } = {}) {
 async function handleApi(req, res, url) {
   const { pathname, searchParams } = url;
   const method = req.method;
+
+  // Same-origin CSRF protection for all mutating API calls
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !authSession.isSameOrigin(req)) {
+    return sendJson(res, 403, { error: 'Cross-origin request rejected.' });
+  }
+
+  // Public auth endpoints
+  if (method === 'GET' && pathname === '/api/auth/status') {
+    return sendJson(res, 200, {
+      enabled: authSession.isEnabled(),
+      authenticated: authSession.isAuthenticated(req),
+    });
+  }
+  if (method === 'POST' && pathname === '/api/auth/login') {
+    if (!authSession.isEnabled()) {
+      return sendJson(res, 200, { ok: true, enabled: false, authenticated: true });
+    }
+    const ip = authSession.getClientIp(req);
+    const rate = authSession.checkRateLimit(ip);
+    if (!rate.allowed) {
+      return sendJson(res, 429, {
+        error: `Too many login attempts. Retry in ${rate.retryAfterSec}s.`,
+      });
+    }
+    const body = await readJsonBody(req, 16 * 1024);
+    if (!authSession.verifyPassword(body.password)) {
+      authSession.recordFailure(ip);
+      auth.logAudit({ actor: 'anonymous', action: 'auth.login.failed', target: ip });
+      return sendJson(res, 401, { error: 'Invalid password.' });
+    }
+    authSession.clearFailures(ip);
+    const token = authSession.createToken();
+    auth.logAudit({ actor: 'ambassador', action: 'auth.login.success', target: ip });
+    return sendJson(
+      res,
+      200,
+      { ok: true, enabled: true, authenticated: true },
+      { 'set-cookie': authSession.buildSessionCookie(req, token) }
+    );
+  }
+  if (method === 'POST' && pathname === '/api/auth/logout') {
+    auth.logAudit({ actor: 'ambassador', action: 'auth.logout', target: authSession.getClientIp(req) });
+    return sendJson(
+      res,
+      200,
+      { ok: true },
+      { 'set-cookie': authSession.buildClearCookie(req) }
+    );
+  }
+
+  // Authentication gate for ALL remaining API endpoints
+  if (!authSession.isAuthenticated(req)) {
+    return sendJson(res, 401, { error: 'Authentication required.' });
+  }
 
   // Bootstrap snapshot
   if (method === 'GET' && pathname === '/api/bootstrap') {
@@ -472,9 +536,14 @@ async function handleRequest(req, res) {
       }
     }
 
-    // Live Sandboxed Project Preview: /preview/<projectId>/...
+    // Live Sandboxed Project Preview: /preview/<projectId>/... (protected when auth is enabled)
     const previewMatch = url.pathname.match(/^\/preview\/([a-z0-9-]+)(\/.*)?$/);
     if (previewMatch && req.method === 'GET') {
+      if (!authSession.isAuthenticated(req)) {
+        setSecurityHeaders(res);
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
+        return res.end('Authentication required.');
+      }
       await ensureHydrated();
       const abs = workspace.resolvePreviewFile(previewMatch[1], previewMatch[2] || '/');
       if (!abs) {
@@ -510,6 +579,7 @@ if (require.main === module) {
     console.log(`AWLAD ALTAHER (اولاد الطاهر) running at http://${HOST}:${PORT}`);
     console.log(`Agents ready: ${AGENT_LIST.map((a) => a.name).join(' & ')}`);
     console.log(`Database: ${supabaseDb.isEnabled() ? 'Supabase (persistent)' : 'Local filesystem (./data & ./projects)'}`);
+    console.log(`Auth lock: ${authSession.isEnabled() ? 'ENABLED (AMBASSADOR_PASSWORD set)' : 'DISABLED (set AMBASSADOR_PASSWORD in .env for public hosting)'}`);
     const anyKey = ['widaa', 'georgina'].some((id) => ai.hasConfiguredProvider(id));
     if (!anyKey) {
       console.log('Notice: No AI provider key configured yet. Open Settings in the UI or add keys to .env.');

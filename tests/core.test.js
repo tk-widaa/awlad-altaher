@@ -27,6 +27,7 @@ const { AuthorizationService } = require('../src/services/authorization');
 const { MemoryService } = require('../src/services/memory');
 const { WorkspaceService } = require('../src/services/workspace');
 const { isLegacyJwt, SupabaseDB } = require('../src/services/supabase-db');
+const { AuthSessionService } = require('../src/services/auth-session');
 
 test('SupabaseDB detects key formats cleanly and stays disabled in tests', () => {
   assert.equal(isLegacyJwt('sb_secret_abc123'), false);
@@ -257,5 +258,85 @@ test('End-to-end HTTP API handles projects, file CRUD, search, scan, ZIP, approv
     assert.equal(audit.integrity.valid, true);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('AuthSessionService enforces password, signed tokens, expiry/tampering, rate limits, and CSRF', async () => {
+  const prevPw = process.env.AMBASSADOR_PASSWORD;
+  const prevSec = process.env.SESSION_SECRET;
+  process.env.AMBASSADOR_PASSWORD = 'strong-test-password-2026';
+  process.env.SESSION_SECRET = '0123456789abcdef0123456789abcdef';
+
+  try {
+    const authSvc = new AuthSessionService();
+    assert.equal(authSvc.isEnabled(), true);
+    assert.equal(authSvc.verifyPassword('wrong'), false);
+    assert.equal(authSvc.verifyPassword('strong-test-password-2026'), true);
+
+    const token = authSvc.createToken();
+    assert.equal(authSvc.verifyToken(token), true);
+    assert.equal(authSvc.verifyToken(token + 'x'), false);
+    assert.equal(authSvc.verifyToken('invalid.token'), false);
+
+    // Rate limiting
+    for (let i = 0; i < 8; i++) authSvc.recordFailure('1.2.3.4');
+    assert.equal(authSvc.checkRateLimit('1.2.3.4').allowed, false);
+    authSvc.clearFailures('1.2.3.4');
+    assert.equal(authSvc.checkRateLimit('1.2.3.4').allowed, true);
+
+    // Same-origin CSRF check
+    assert.equal(authSvc.isSameOrigin({ headers: { host: 'awlad.vercel.app', origin: 'https://awlad.vercel.app' } }), true);
+    assert.equal(authSvc.isSameOrigin({ headers: { host: 'awlad.vercel.app', origin: 'https://evil.example' } }), false);
+
+    // HTTP-level gate check
+    const { server } = require('../server');
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const unauthBoot = await fetch(`${base}/api/bootstrap`);
+      assert.equal(unauthBoot.status, 401);
+
+      const unauthPrev = await fetch(`${base}/preview/awlad-demo/`);
+      assert.equal(unauthPrev.status, 401);
+
+      const status = await (await fetch(`${base}/api/auth/status`)).json();
+      assert.equal(status.enabled, true);
+      assert.equal(status.authenticated, false);
+
+      const badLogin = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password: 'nope' }),
+      });
+      assert.equal(badLogin.status, 401);
+
+      const csrfRes = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://attacker.example' },
+        body: JSON.stringify({ password: 'strong-test-password-2026' }),
+      });
+      assert.equal(csrfRes.status, 403);
+
+      const goodLogin = await fetch(`${base}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password: 'strong-test-password-2026' }),
+      });
+      assert.equal(goodLogin.status, 200);
+      const cookie = goodLogin.headers.get('set-cookie').split(';')[0];
+
+      const authBoot = await fetch(`${base}/api/bootstrap`, { headers: { cookie } });
+      assert.equal(authBoot.status, 200);
+      assert.equal(authBoot.headers.get('x-frame-options'), 'DENY');
+      assert.ok(authBoot.headers.get('content-security-policy'));
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    if (prevPw === undefined) delete process.env.AMBASSADOR_PASSWORD;
+    else process.env.AMBASSADOR_PASSWORD = prevPw;
+    if (prevSec === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSec;
   }
 });

@@ -10,6 +10,39 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <!-- Ambassador Authentication Gate (shown only when server auth is enabled & locked) -->
+  <div id="loginGate" class="login-gate hidden">
+    <div class="login-card">
+      <div class="brand" style="justify-content:center;margin-bottom:16px">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="32" height="32" fill="none">
+            <rect x="2" y="2" width="32" height="32" rx="9" fill="url(#agLogin)" />
+            <path d="M11 24L18 10L25 24M13.5 19.5H22.5" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            <defs>
+              <linearGradient id="agLogin" x1="0" y1="0" x2="36" y2="36">
+                <stop stop-color="#6366f1" />
+                <stop offset="1" stop-color="#10b981" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <strong data-i18n="brandName">أولاد الطاهر</strong>
+          <span data-i18n="loginTitle">بوابة السفير المحمية</span>
+        </div>
+      </div>
+      <p class="muted" style="text-align:center;margin:0 0 18px;font-size:13px" data-i18n="loginHint">أدخل كلمة مرور السفير للوصول إلى منصة الوكلاء والمشاريع.</p>
+      <form id="loginForm" class="form-grid" autocomplete="on">
+        <div class="form-field">
+          <label for="loginPassword" data-i18n="loginPasswordLabel">كلمة المرور</label>
+          <input id="loginPassword" type="password" required autocomplete="current-password" placeholder="••••••••••••" />
+        </div>
+        <div id="loginError" class="login-error hidden"></div>
+        <button class="btn btn-primary" type="submit" id="loginSubmitBtn" data-i18n="loginButton">تسجيل الدخول</button>
+      </form>
+    </div>
+  </div>
+
   <div class="app-shell">
     <!-- Sidebar Navigation -->
     <aside class="sidebar" id="sidebar">
@@ -77,7 +110,10 @@
             <span data-i18n="ambassadorTitle">السفير — المالك</span>
           </div>
         </div>
-        <button class="lang-btn" id="langToggle">EN</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="lang-btn hidden" id="logoutBtn" data-i18n="logout">خروج</button>
+          <button class="lang-btn" id="langToggle">EN</button>
+        </div>
       </div>
     </aside>
 
